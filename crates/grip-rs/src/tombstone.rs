@@ -90,7 +90,7 @@ pub fn delete_batch(
     log_dir: &Path,
     documents_count: usize,
 ) -> io::Result<Vec<bool>> {
-    if ids.iter().any(|i| *i as usize > documents_count) {
+    if ids.iter().any(|i| *i as usize >= documents_count) {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "Could not find one or more of the points to delete",
@@ -107,7 +107,9 @@ pub fn delete_batch(
     for i in ids {
         let deleted = tombstones.delete(*i);
         deletion_mask.push(deleted);
-        writer.write_all(&i.to_le_bytes())?;
+        if deleted {
+            writer.write_all(&i.to_le_bytes())?;
+        }
     }
 
     writer.flush()?;

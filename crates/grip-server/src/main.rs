@@ -23,7 +23,7 @@ use grip_rs::{
     CleanupParams, MutableIndex, SearchParams, SparseVector, Visited, cleanup,
     delta::{DeltaError, MAX_DELTA, persist_delta_insert},
     search_all,
-    tombstone::delete as tombstone_deletion,
+    tombstone::{delete as tombstone_deletion, delete_batch},
 };
 use rayon::ThreadPoolBuilder;
 use serde::{Deserialize, Serialize};
@@ -478,6 +478,47 @@ impl ResponseError for DeletionError {
     }
 }
 
+async fn delete_points(
+    request: web::Json<DeletePointsRequest>,
+    data: web::Data<ServerState>,
+) -> Result<HttpResponse, DeletionError> {
+    let mi = data.index.read().map_err(|_| DeletionError::MutexError)?;
+    let delta_m = mi.delta.read().map_err(|_| DeletionError::MutexError)?;
+    let n_delta = delta_m.docs.len();
+    drop(delta_m);
+    // the user gives a batch of external ids
+    let internals = request
+        .into_inner()
+        .ids
+        .iter()
+        .map(|i| mi.internal_id(*i, n_delta).ok_or(DeletionError::NotFound))
+        .collect::<Result<Vec<u32>, DeletionError>>()?;
+    let res = delete_batch(
+        &internals,
+        &mi.tombstones,
+        &mi.dir(&data.base_dir),
+        mi.ids.len() + n_delta,
+    );
+    match res {
+        Err(e) => match e.kind() {
+            io::ErrorKind::NotFound => return Err(DeletionError::NotFound),
+            _ => return Err(DeletionError::IOError(e.to_string())),
+        },
+        Ok(d) => {
+            if d.iter().all(|b| !*b) {
+                return Ok(HttpResponse::NoContent().finish());
+            }
+        }
+    }
+
+    Ok(HttpResponse::Accepted().finish())
+}
+
+#[derive(Debug, Deserialize, Clone)]
+struct DeletePointsRequest {
+    ids: Vec<u32>,
+}
+
 async fn delete_point(
     path: web::Path<u32>,
     data: web::Data<ServerState>,
@@ -749,6 +790,7 @@ async fn main() -> Result<(), String> {
             .route("/search", web::post().to(post_search))
             .route("/points/{id}", web::delete().to(delete_point))
             .route("/points", web::post().to(post_point))
+            .route("/batch/points", web::delete().to(delete_points))
     })
     .workers(args.num_workers)
     .bind((args.host.as_deref().unwrap_or("127.0.0.1"), args.port))

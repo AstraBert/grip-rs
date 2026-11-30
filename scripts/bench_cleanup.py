@@ -58,6 +58,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--cleanup-timeout", type=float, default=1800, help="seconds to wait for the cleanup")
     p.add_argument("--threshold", type=float, default=0.5, help="deleted ratio that triggers the server")
     p.add_argument("--pre-percent", type=float, default=45, help="deletes: percent deleted before the baseline")
+    p.add_argument("--delete-batch", type=int, default=5000, help="deletes: ids in each DELETE /batch/points request")
     p.add_argument("--delete-percent", type=float, default=55, help="deletes: percent deleted at the end")
     p.add_argument("--delta-fill", type=int, default=MAX_DELTA, help="delta: documents that fill the delta")
     p.add_argument("--seed", type=int, default=7)
@@ -220,33 +221,32 @@ async def get_info(client: httpx.AsyncClient) -> dict:
 
 
 async def delete_until(
-    client: httpx.AsyncClient, order: list[int], pos: int, target: float, run: Run | None, threshold: float
+    client: httpx.AsyncClient,
+    order: list[int],
+    pos: int,
+    target: float,
+    run: Run | None,
+    threshold: float,
+    batch: int,
 ) -> int:
-    """Delete ids from `order[pos:]` until the deleted ratio reaches `target`. Returns the new position.
+    """Delete ids from `order[pos:]`, `batch` at a time, until the deleted ratio reaches `target`.
+    Returns the new position.
 
-    If `run` is given, the moment the ratio crosses `threshold` is the trigger time."""
-    sem = asyncio.Semaphore(16)
-    failures = 0
-
-    async def one(i: int) -> None:
-        nonlocal failures
-        async with sem:
-            r = await client.delete(f"/points/{i}")
-            if r.status_code not in (202, 204, 404):
-                failures += 1
-
-    chunk = 2000
+    If `run` is given, the moment the ratio crosses `threshold` is the trigger time.
+    The ratio is checked between batches, so it can go over `target` by up to one batch."""
     while pos < len(order):
         info = await get_info(client)
         if run is not None and run.t_trigger is None and info["deleted_ratio"] >= threshold:
             run.t_trigger = run.now()
         if info["deleted_ratio"] >= target:
             break
-        part = order[pos : pos + chunk]
+        part = order[pos : pos + batch]
         pos += len(part)
-        await asyncio.gather(*(one(i) for i in part))
-    if failures:
-        raise SystemExit(f"{failures} deletes failed with an unexpected status")
+        # one request at a time: the server appends all ids of a batch to the log
+        r = await client.request("DELETE", "/batch/points", json={"ids": part})
+        # 202: all deleted. 204: some were deleted already. 404: an unknown id, nothing is deleted.
+        if r.status_code not in (202, 204):
+            raise SystemExit(f"DELETE /batch/points returned {r.status_code}: {r.text}")
     return pos
 
 
@@ -314,7 +314,7 @@ async def run_bench(args: argparse.Namespace) -> int:
         pos = 0
         if args.mode == "deletes":
             print(f"deleting up to {args.pre_percent:.0f} percent (below the trigger) ...")
-            pos = await delete_until(client, order, 0, args.pre_percent / 100, None, args.threshold)
+            pos = await delete_until(client, order, 0, args.pre_percent / 100, None, args.threshold, args.delete_batch)
         else:
             print(f"filling the delta with {args.delta_fill - 1} documents (one short of full) ...")
             await fill_delta(client, docs, args.delta_fill - 1)
@@ -356,7 +356,7 @@ async def run_bench(args: argparse.Namespace) -> int:
         writer = None
         if args.mode == "deletes":
             print(f"deleting up to {args.delete_percent:.0f} percent (crosses the trigger) ...")
-            await delete_until(client, order, pos, args.delete_percent / 100, run, args.threshold)
+            await delete_until(client, order, pos, args.delete_percent / 100, run, args.threshold, args.delete_batch)
             if run.t_trigger is None:
                 print("the deleted ratio never crossed the threshold, nothing to measure")
                 run.stop.set()
